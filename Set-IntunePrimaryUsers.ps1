@@ -1,5 +1,5 @@
 <#PSScriptInfo
-.VERSION        7.4.6
+.VERSION        7.5.0
 .GUID           feedbeef-beef-4dad-beef-000000000001
 .AUTHOR         @MrTbone_se (T-bone Granheden)
 .COPYRIGHT      (c) 2026 T-bone Granheden. MIT License - free to use with attribution.
@@ -15,12 +15,12 @@
     5.0.2504.1 - Changed all requests to use invoke-mggraphrequets
     5.0.2504.2 - Bug fixing and error and throttling handling
     5.1.2504.3 - Changed sorting and selecting from the sign-in logs and overall performance improvements
-    6.0.2510.1 - A complete rewrite of the processes due to changes in Microsoft Graph, now 10x faster and more reliable 
+    6.0.2510.1 - A complete rewrite of the processes due to changes in Microsoft Graph, now 10x faster and more reliable
     6.0.2510.2 - Added T-Bone logging function throughout the script to better track execution and errors
     6.0.2510.3 - Improved logic and performance of the user sign-in data processing
     6.0.2510.4 - Added a fallback for windows devices with no Windows sign-in logs, to use application sign-in logs instead
     6.0.2510.5 - New parameters for keep and replace accounts
-    6.0.2511.1 - New parameters for Intune only or both Intune and Co-managed 
+    6.0.2511.1 - New parameters for Intune only or both Intune and Co-managed
     6.1.2511.2 - Bug fixes with DeviceTimeSpan and changed the name of the script to Set-IntunePrimaryUsers.ps1
     6.1.2512.1 - Added Certificate based auth and app based auth support in Invoke-ConnectMgGraph function
     6.2 2512.1 - Added versions on functions to keep track of changes, aslo worked through declarations, comments and fixed minor bugs
@@ -40,6 +40,7 @@
     7.4.4 2026-02-24 Fix AuthClientSecret
     7.4.5 2026-02-24 Fixed ClientSecret authentication without exposing secrets
     7.4.6 2026-03-02 Fix to support both secure and non secure secret string using object type
+    7.5.0 2026-12-23 Minor structure update
 #>
 
 <#
@@ -235,22 +236,23 @@ if($Testmode)               {$WhatIfPreference = 1}                             
 
 #region ---------------------------------------------------[Import Modules and Extensions]-----------------------------------------
 # Import Microsoft.Graph.Authentication with automatic version conflict resolution
-[string]$ModuleName = 'Microsoft.Graph.Authentication'
-if (-not (Get-Module -Name $ModuleName)) {
-    try { # Try normal import first
-        & {$VerbosePreference = 'SilentlyContinue'; Import-Module $ModuleName -ErrorAction Stop}
-        Write-Verbose "Imported $ModuleName v$((Get-Module -Name $ModuleName).Version)"
-    }
-    catch { # Reported bug with missmatch version. This will catch the error and try to clean up and retry the import
-        if ($_.Exception -is [System.TypeLoadException] -or $_.Exception.Message -match 'does not have an implementation') {
-            Write-Warning "Module version conflict detected - cleaning up and retrying"
-            & {$VerbosePreference = 'SilentlyContinue'; Get-Module Microsoft.Graph.* | Remove-Module -Force -ErrorAction SilentlyContinue}
-            [version]$LatestVersion = (Get-Module -Name $ModuleName -ListAvailable | Sort-Object Version -Descending | Select-Object -First 1).Version
-            & {$VerbosePreference = 'SilentlyContinue'; Import-Module $ModuleName -RequiredVersion $LatestVersion -Force -ErrorAction Stop}
-            Write-Verbose "Resolved conflict - imported $ModuleName v$LatestVersion"
-        } else {throw}
-    }
-} else {Write-Verbose "Module '$ModuleName' already loaded v$((Get-Module -Name $ModuleName).Version)"}
+$RequiredModuleNames = [System.Collections.Generic.List[string]]::new()
+$RequiredModuleNames.Add('Microsoft.Graph.Authentication')
+foreach ($ModuleName in $RequiredModuleNames) {
+	$ModuleInfo = Get-Module -ListAvailable -Name $ModuleName | Sort-Object Version -Descending | Select-Object -First 1
+	if (-not $ModuleInfo) {
+		throw "Required module '$ModuleName' is not installed. Install it with 'Install-Module $ModuleName -Scope CurrentUser -Force -AllowClobber'."
+	}
+	Write-Verbose "Verified $ModuleName v$($ModuleInfo.Version) is available"
+}
+# This script never loads Az, but Az loaded earlier in the same session (profile, other scripts) can still have claimed Azure.Core/Azure.Identity
+if (-not (Get-Module -Name 'Microsoft.Graph.Authentication') -and (Get-Module -Name 'Az.Accounts')) {
+	Write-Warning "Az.Accounts is already loaded in this PowerShell session. If Microsoft Graph sign-in fails with an Azure.Core/Azure.Identity error, run the script in a new session (e.g. 'pwsh -NoProfile -File <script>')."
+}
+# Import Graph auth in the main runspace so its cmdlets resolve without a lazy-load race.
+if (-not (Get-Module -Name 'Microsoft.Graph.Authentication')) {
+	Import-Module 'Microsoft.Graph.Authentication' -Verbose:$false -ErrorAction Stop
+}
 #endregion
 
 #region ---------------------------------------------------[Static Variables]------------------------------------------------------
@@ -268,45 +270,72 @@ if([string]::IsNullOrWhiteSpace($ReportTitle)) {[string]$ReportTitle = $ScriptAc
 #endregion
 
 #region ---------------------------------------------------[Functions]------------------------------------------------------------
-function Get-MgDeviceIdsFromGroupRegex {
-<#
+function Invoke-TboneLog {
+	<#
 .SYNOPSIS
-    Retrieves the IDs (AzureAdDeviceId) of the devices that belong to the groups matching the regular expressions.
+    Unified tiny logger for PowerShell 5.1–7.5 and Azure Automation; overrides Write-* cmdlets and stores all messages in-memory
+.DESCRIPTION
+    A lightweight, cross-platform logging solution that intercepts all Write-Host, Write-Output, Write-Verbose,
+    Write-Warning, and Write-Error calls. Stores messages in memory with timestamps and can optionally output to:
+    -LogToGUI - Console (real-time during execution) -LogToDisk - Disk (log file at script completion) -LogToEventlog - Windows Event Log (Application log)
+.NOTES
+    Author:  @MrTbone_se (T-bone Granheden)
+    Version: 1.2.0
+
+    Version History:
+    1.0 - Initial version
+    1.0.1 - Fixed event log source creation for first-time runs
+    1.1.0 - Added parameter logName and logEventIds to customize event log source and file log name
+    1.2.0 - Write-Verbose is skipped entirely (no buffering, no call-stack lookup) when VerbosePreference is SilentlyContinue
 #>
-    [CmdletBinding()]
-    param(
-        [string[]]$GroupRegexes
-    )
-    
-    [System.Collections.Generic.HashSet[string]]$DeviceIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    if (-not $GroupRegexes -or $GroupRegexes.Count -eq 0) { return $DeviceIds }
-
-    Write-Verbose "Searching for groups that match the Regex patterns..."
-    $AllGroups = Invoke-MgGraphRequestSingle -GraphMethod 'GET' -GraphObject 'groups' -GraphProperties 'id,displayName'
-    
-    [string]$CombinedRegex = ($GroupRegexes -join '|')
-    $MatchedGroups = $AllGroups | Where-Object { $_.displayName -match $CombinedRegex }
-    
-    Write-Verbose "$($MatchedGroups.Count) groups matching the patterns have been found."
-
-    foreach ($Group in $MatchedGroups) {
-        Write-Verbose "Retrieving transitive members of the group: $($Group.displayName)"
-        $Members = Invoke-MgGraphRequestSingle -GraphMethod 'GET' -GraphObject "groups/$($Group.id)/transitiveMembers" -GraphProperties 'deviceId' -GraphCount $true
-        
-        $MemberList = if ($null -ne $Members -and $Members.PSObject.Properties.Match('Items').Count -gt 0) { $Members.Items } else { $Members }
-        
-        if ($MemberList) {
-            foreach ($Member in $MemberList) {
-                if (
-                    $Member.'@odata.type' -eq '#microsoft.graph.device' -and
-                    -not [String]::IsNullOrEmpty($Member.deviceId)
-                    ) { [void]$DeviceIds.Add($Member.deviceId) }
-            }
-        }
-    }
-    
-    Write-Verbose "Total unique devices collected: $($DeviceIds.Count)"
-    return $DeviceIds
+	[CmdletBinding()]
+	param(
+		[Parameter(                     HelpMessage = 'Start=Begin logging, Stop=End and output log array')]
+		[ValidateSet('Start', 'Stop')]
+		[string]$LogMode,
+		[Parameter(                     HelpMessage = 'Name of Log, to set name for Eventlog and Filelog')]
+		[string]$LogName = "PowerShellScript",
+		[Parameter(                     HelpMessage = 'Show output in console during execution')]
+		[bool]$LogToGUI = $true,
+		[Parameter(                     HelpMessage = 'Write complete log array to Windows Eventlog when script ends')]
+		[bool]$LogToEventlog = $true,
+		[Parameter(                     HelpMessage = 'EventLog IDs as hashtable: @{Info=11001; Warn=11002; Error=11003}')]
+		[hashtable]$LogEventIds = @{Info = 11001; Warn = 11002; Error = 11003 },
+		[Parameter(                     HelpMessage = 'Return complete log array as Host output when script ends (Good for Intune Remediations)')]
+		[bool]$LogToHost = $True,
+		[Parameter(                     HelpMessage = 'Write complete log array to filelog on disk when script ends')]
+		[bool]$LogToDisk = $true,
+		[Parameter(                     HelpMessage = 'Path where Disk logs are saved (if LogToDisk is enabled)')]
+		[string]$LogPath = "$env:TEMP"
+	)
+	# Auto-detect mode: if logger functions is already loaded in memory and no mode specified, assume Stop
+	if (!$LogMode) { $LogMode = if (Get-Variable -Name _l -Scope Global -EA 0) { 'Stop' }else { 'Start' } }
+	if (!$LogPath) { $LogPath = if ($global:_p) { $global:_p }elseif ($env:TEMP) { $env:TEMP }else { '/tmp' } }
+	# Stop mode: Save logs and cleanup
+	if ($LogMode -eq 'Stop') {
+		if ((Get-Variable -Name _l -Scope Global -EA 0) -and (Test-Path function:\global:_Save)) { _Save; if ($global:_r) { , $global:_l.ToArray() } }
+		Unregister-Event -SourceIdentifier PowerShell.Exiting -ea 0 -WhatIf:$false
+		if (Test-Path function:\global:_Clean) { _Clean }
+		return
+	}
+	# Start mode: Initialize logging and proxy all Write-* functions
+	if ($LogMode -eq 'Start') {
+		# Create helper functions and variables
+		$global:_az = $env:AZUREPS_HOST_ENVIRONMENT -or $env:AUTOMATION_ASSET_ACCOUNTID # Detect Azure Automation environment
+		$global:_l = [Collections.Generic.List[string]]::new(); $global:_g = $LogToGUI; $global:_s = $Logname; $global:_n = "{0}-{1:yyyyMMdd-HHmmss}" -f $Logname, (Get-Date); $global:_p = $LogPath; $global:_d = $LogToDisk; $global:_e = $LogToEventlog; $global:_i = $LogEventIds; $global:_r = $LogToHost; $global:_w = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
+		if (!(Test-Path function:\global:_Time)) { function global:_Time { Get-Date -f 'yyyy-MM-dd,HH:mm:ss' } }
+		if (!(Test-Path function:\global:_ID)) { function global:_ID { $c = (Get-PSCallStack)[2]; $n = if ($c.Command -and $c.Command -ne '<ScriptBlock>') { $c.Command }elseif ($c.FunctionName -and $c.FunctionName -ne '<ScriptBlock>') { $c.FunctionName }else { 'Main-Script' }; if ($n -like '*.ps1') { 'Main-Script' }else { $n } } }
+		if (!(Test-Path function:\global:_Save)) { function global:_Save { try { if ($global:_d) { [IO.Directory]::CreateDirectory($global:_p) | Out-Null; [IO.File]::WriteAllLines((Join-Path $global:_p "$($global:_n).log"), $global:_l.ToArray()) }; if ($global:_e -and $global:_w) { $isAdmin = $false; try { $id = [Security.Principal.WindowsIdentity]::GetCurrent(); $isAdmin = ([Security.Principal.WindowsPrincipal]::new($id)).IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator) }catch {}; $la = $global:_l -join "`n"; $h = $la -match ',ERROR,'; $et = if ($h) { 'Error' }elseif ($la -match ',WARN,') { 'Warning' }else { 'Information' }; $eid = if ($h) { $global:_i.Error }elseif ($la -match ',WARN,') { $global:_i.Warn }else { $global:_i.Info }; $ok = $false; try { Write-EventLog -LogName Application -Source $global:_s -EventId $eid -EntryType $et -Message $la -EA Stop; $ok = $true }catch {}; if (-not $ok -and $isAdmin) { try { [Diagnostics.EventLog]::CreateEventSource($global:_s, 'Application') }catch {}; try { Write-EventLog -LogName Application -Source $global:_s -EventId $eid -EntryType $et -Message $la }catch {} } } }catch {} } }
+		if (!(Test-Path function:\global:_Clean)) { function global:_Clean { $WhatIfPreference = $false; Remove-Item -Path function:\Write-Host, function:\Write-Output, function:\Write-Warning, function:\Write-Error, function:\Write-Verbose, function:\_Save, function:\_Clean, function:\_ID, function:\_Time -ea 0 -Force; Remove-Variable -Name _l, _g, _s, _n, _p, _d, _e, _i, _r, _w, _az -Scope Global -ea 0 } }
+		# Register exit handler FIRST (before Write-* overrides)
+		$null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action { if ($global:_l) { try { _Save }catch {} }; if (Test-Path function:\_Clean) { _Clean } } -MaxTriggerCount 1
+		# Create Write-* proxy functions (skip in Azure Automation)
+		function Script:Write-Host { $m = "$args"; $c = (Get-PSCallStack)[1]; $r = "Row$($c.ScriptLineNumber)"; $e = "$(_Time),INFO,$r,$(_ID),$m"; $global:_l.Add($e); if ($global:_g) { if ($global:_az) { Microsoft.PowerShell.Utility\Write-Output $m }else { Microsoft.PowerShell.Utility\Write-Host $e -ForegroundColor Green } } }
+		function Script:Write-Output { $m = "$args"; $c = (Get-PSCallStack)[1]; $r = "Row$($c.ScriptLineNumber)"; $e = "$(_Time),OUTPUT,$r,$(_ID),$m"; $global:_l.Add($e); if ($global:_g) { if ($global:_az) { Microsoft.PowerShell.Utility\Write-Output $m }else { Microsoft.PowerShell.Utility\Write-Host $e -ForegroundColor Green } } }
+		function Script:Write-Verbose { if ($VerbosePreference -eq 'SilentlyContinue') { return }; $m = "$args"; $c = (Get-PSCallStack)[1]; $r = "Row$($c.ScriptLineNumber)"; $e = "$(_Time),VERBOSE,$r,$(_ID),$m"; $global:_l.Add($e); if ($global:_g) { if ($global:_az) { Microsoft.PowerShell.Utility\Write-Verbose $m }else { Microsoft.PowerShell.Utility\Write-Host $e -ForegroundColor cyan } } }
+		function Script:Write-Warning { $m = "$args"; $c = (Get-PSCallStack)[1]; $r = "Row$($c.ScriptLineNumber)"; $e = "$(_Time),WARN,$r,$(_ID),$m"; $global:_l.Add($e); if ($global:_g) { if ($global:_az) { Microsoft.PowerShell.Utility\Write-Warning $m }else { Microsoft.PowerShell.Utility\Write-Host $e -ForegroundColor Yellow } }; if ($WarningPreference -eq 'Stop') { _Save; _Clean; exit } }
+		function Script:Write-Error { $m = "$args"; $c = (Get-PSCallStack)[1]; $r = "Row$($c.ScriptLineNumber)"; $e = "$(_Time),ERROR,$r,$(_ID),$m"; $global:_l.Add($e); if ($global:_g) { if ($global:_az) { Microsoft.PowerShell.Utility\Write-Error $m }else { Microsoft.PowerShell.Utility\Write-Host $e -ForegroundColor Red } }; if ($ErrorActionPreference -eq 'Stop') { _Save; _Clean; exit } }
+	}
 }
 function Invoke-ConnectMgGraph {
 <#
@@ -316,323 +345,217 @@ function Invoke-ConnectMgGraph {
     Supports Managed Identity, Interactive, Client Secret, and Certificate authentication...
 .NOTES
     Author:  @MrTbone_se (T-bone Granheden)
-    Version: 2.0
-    
+    Version: 3.0
+
     Version History:
     1.0 - Initial version
     2.0 - 2026-01-09 - Changed parameter names and fixed minor bugs on certificate authentication
     2.1 - 2026-02-24 - Fixed ClientSecret authentication PSCredential creation
     2.2 - 2026-03-01 - Fix to support both secure and non secure secret string using object type
+    3.0 - 2026-06-05 - Complete reconstruction to allign with invoke-connectazaccount and some new features like context reuse and scope isolation
 #>
-    [CmdletBinding()]
-    param (
-        [Parameter(             HelpMessage = "Array of required Microsoft Graph API permission scopes example:('User.Read.All','DeviceManagementManagedDevices.ReadWrite.All') ")]
-        [string[]]$RequiredScopes = @("User.Read.All"),
+	[CmdletBinding()]
+	param (
+		[Parameter(HelpMessage = "Microsoft Graph permission scopes required by the script, for example: ('User.Read.All','DeviceManagementManagedDevices.ReadWrite.All')")]
+		[string[]]$RequiredScopes = @('User.Read.All'),
 
-        [Parameter(             HelpMessage = "Entra ID Tenant ID (directory ID) (required for Client Secret or Certificate authentication)")]
-        [ValidateNotNullOrEmpty()]
-        [string]$AuthTenantId,
-        
-        [Parameter(             HelpMessage = "Entra ID Application ID (ClientID) (required for Client Secret or Certificate authentication)")]
-        [ValidateNotNullOrEmpty()]
-        [string]$AuthClientId, 
+		[Parameter(HelpMessage = "Tenant ID for app-only authentication or a specific target tenant")]
+		[string]$AuthTenantId,
 
-        [Parameter(             HelpMessage = "Client Secret as SecureString or stringfor app-only authentication (require also ClientId and TenantId)")]
-        [ValidateNotNull()]
-        [Object]$AuthClientSecret,
+		[Parameter(HelpMessage = "Application (client) ID for app-only authentication or a user-assigned managed identity")]
+		[string]$AuthClientId,
 
-        [Parameter(             HelpMessage = "Certificate subject name for certificate-based authentication (if certificate is stored in CurrentUser or LocalMachine store)")]
-        [ValidateNotNullOrEmpty()]
-        [string]$AuthCertName,
+		[Parameter(HelpMessage = "Client secret for app-only authentication")]
+		[object]$AuthClientSecret,
 
-        [Parameter(             HelpMessage = "Certificate thumbprint for certificate-based authentication (if certificate is stored in CurrentUser or LocalMachine store)")]
-        [ValidateNotNullOrEmpty()]
-        [string]$AuthCertThumbprint,
-        
-        [Parameter(             HelpMessage = "File path to certificate (.pfx or .cer) for certificate-based authentication (if certificate is stored as a file)")]
-        [ValidateNotNullOrEmpty()]
-        [string]$AuthCertPath,
-        
-        [Parameter(             HelpMessage = "Password for certificate file as SecureString (required if certificate is stored as a file and password-protected)")]
-        [SecureString]$AuthCertPassword
-    )
+		[Parameter(HelpMessage = "Certificate subject name for certificate-based authentication")]
+		[string]$AuthCertName,
 
-    Begin {
-        $ErrorActionPreference = 'Stop'
-        [string]$ResourceURL = "https://graph.microsoft.com/"
-        
-        # Detect authentication method based on parameters and environment (priority: ClientSecret > Certificate > ManagedIdentity > Interactive)
-        [bool]$HasClientId     = -not [string]::IsNullOrWhiteSpace($AuthClientId)
-        [bool]$HasTenantId     = -not [string]::IsNullOrWhiteSpace($AuthTenantId)
-        [bool]$HasClientSecret = $null -ne $AuthClientSecret
-        [bool]$HasCertInput    = -not [string]::IsNullOrWhiteSpace($AuthCertThumbprint) -or -not [string]::IsNullOrWhiteSpace($AuthCertName) -or -not [string]::IsNullOrWhiteSpace($AuthCertPath)
+		[Parameter(HelpMessage = "Certificate thumbprint for certificate-based authentication")]
+		[string]$AuthCertThumbprint,
 
-        [string]$AuthMethod = if ($HasClientSecret -and $HasClientId -and $HasTenantId) {'ClientSecret'}
-        elseif ($HasCertInput -and $HasClientId -and $HasTenantId)                      {'Certificate'}
-        elseif ($env:IDENTITY_ENDPOINT -and $env:IDENTITY_HEADER)                       {'ManagedIdentity'}
-        else                                                                            {'Interactive'}
-        Write-Verbose "Using authentication method: $AuthMethod"
-    }
+		[Parameter(HelpMessage = "Path to the certificate file (.pfx or .cer) for certificate-based authentication")]
+		[string]$AuthCertPath,
 
-    Process {
-        try {
-            # Check for existing valid connection and required scopes
-            try {
-                $Context = Get-MgContext -ErrorAction SilentlyContinue
-                if ($Context) {
-                    Write-Verbose "Existing connection found for: $($Context.Account)"
-                    # Validate scopes only for Interactive auth (Managed Identity/app-only doesn't use delegated scopes)
-                    if ($AuthMethod -eq 'Interactive') {
-                        [string[]]$CurrentScopes = @($Context.Scopes)
-                        [string[]]$MissingScopes = @($RequiredScopes | Where-Object { $_ -notin $CurrentScopes })
-                        
-                        if ($MissingScopes.Count -eq 0) {
-                            Write-Verbose "Reusing existing connection with valid scopes"
-                            return $Context.Account
-                        }
-                        Write-Verbose "Existing connection missing scopes: $($MissingScopes -join ', ')"
-                        Disconnect-MgGraph -ErrorAction SilentlyContinue
-                    } else {
-                        # For app-only auth, reuse existing connection
-                        return $Context.Account
-                    }
-                }
-            }
-            catch {
-                Write-Verbose "No existing connection found"
-            }
-            
-            # Build connection parameters
-            $ConnectParams = @{ NoWelcome = $true }
-            
-            switch ($AuthMethod) {
-                'ManagedIdentity' {
-                    Write-Verbose "Connecting with Managed Identity"
-                    
-                    # Validate environment variables
-                    if (-not $env:IDENTITY_ENDPOINT -or -not $env:IDENTITY_HEADER) {
-                        throw "Managed Identity environment variables not set"
-                    }
-                    
-                    # Get Graph SDK version for compatibility
-                    [version]$GraphVersion = (Get-Module -Name 'Microsoft.Graph.Authentication' -ListAvailable | 
-                        Sort-Object Version -Descending | Select-Object -First 1).Version
-                    Write-Verbose "Graph SDK version: $GraphVersion"
-                    
-                    if ($GraphVersion -ge [version]"2.0.0") {
-                        $ConnectParams['Identity'] = $true
-                    } else {
-                        # For older SDK versions, get token manually from managed identity endpoint
-                        [hashtable]$Headers = @{
-                            'X-IDENTITY-HEADER' = $env:IDENTITY_HEADER
-                            'Metadata' = 'True'
-                        }
-                        $Response = Invoke-RestMethod -Uri "$($env:IDENTITY_ENDPOINT)?resource=$ResourceURL" -Method GET -Headers $Headers -TimeoutSec 30 -ErrorAction Stop
-                        if (-not $Response -or [string]::IsNullOrWhiteSpace($Response.access_token)) {
-                            throw "Failed to retrieve access token from managed identity endpoint"
-                        }
-                        $ConnectParams['AccessToken'] = $Response.access_token
-                        Write-Verbose "Retrieved managed identity token"
-                    }
-                }
-                
-                'ClientSecret' {
-                    Write-Verbose "Connecting with Client Secret"
-                    # Validate required inputs
-                    if (-not $HasClientId -or -not $HasTenantId) {
-                        throw "ClientSecret authentication requires both ClientId and TenantId."
-                    }
-                    # Convert to SecureString if it's a plain string
-                    [SecureString]$SecureClientSecret = if ($AuthClientSecret -is [SecureString]) {$AuthClientSecret}
-                        elseif ($AuthClientSecret -is [string]) {ConvertTo-SecureString -String $AuthClientSecret -AsPlainText -Force}
-                        else {throw "AuthClientSecret must be either a string or SecureString"}
-                    # Now lets use the secure string to build credentials    
-                    [System.Management.Automation.PSCredential]$ClientCredential = [System.Management.Automation.PSCredential]::new($AuthClientId, $SecureClientSecret)
-                    $ConnectParams['TenantId']               = $AuthTenantId
-                    $ConnectParams['ClientSecretCredential'] = $ClientCredential
-                    Write-Verbose "Using ClientId: $AuthClientId, TenantId: $AuthTenantId"
-                }
-                
-                'Certificate' {
-                    Write-Verbose "Connecting with Certificate"
-                    # Validate required inputs
-                    if (-not $HasClientId -or -not $HasTenantId) {
-                        throw "Certificate authentication requires both ClientId and TenantId."
-                    }
-                    $ConnectParams['ClientId'] = $AuthClientId
-                    $ConnectParams['TenantId'] = $AuthTenantId
-                    
-                    # Handle different certificate input methods
-                    if ($AuthCertThumbprint) {
-                        $ConnectParams['CertificateThumbprint'] = $AuthCertThumbprint
-                        Write-Verbose "Using certificate thumbprint: $AuthCertThumbprint"
-                    }
-                    elseif ($AuthCertName) {
-                        $ConnectParams['CertificateName'] = $AuthCertName
-                        Write-Verbose "Using certificate name: $AuthCertName"
-                    }
-                    elseif ($AuthCertPath) {
-                        # Load certificate from file
-                        if (-not (Test-Path $AuthCertPath)) {
-                            throw "Certificate file not found: $AuthCertPath"
-                        }
-                        
-                        try {
-                            # Declare variable for StrictMode compliance
-                            [System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert = $null
-                            # Use MachineKeySet flag for Azure Automation compatibility
-                            [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]$KeyFlags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::MachineKeySet
-                            
-                            if ($AuthCertPassword) {
-                                $Cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
-                                    $AuthCertPath, 
-                                    $AuthCertPassword,
-                                    $KeyFlags
-                                )
-                            } else {
-                                $Cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($AuthCertPath, [string]::Empty, $KeyFlags)
-                            }
-                            
-                            # Validate certificate has private key (required for auth)
-                            if (-not $Cert.HasPrivateKey) {
-                                throw "Certificate does not contain a private key, which is required for authentication"
-                            }
-                            
-                            $ConnectParams['Certificate'] = $Cert
-                            Write-Verbose "Loaded certificate from: $AuthCertPath (Subject: $($Cert.Subject), Expires: $($Cert.NotAfter))"
-                        }
-                        catch {
-                            throw "Failed to load certificate: $($_.Exception.Message)"
-                        }
-                    }
-                    else {
-                        throw "No certificate specified. Use CertificateThumbprint, CertificateName, or CertificatePath"
-                    }
-                }
-                
-                'Interactive' {
-                    Write-Verbose "Connecting interactively"
-                    # Ensure scopes are a string array
-                    $ConnectParams['Scopes'] = @($RequiredScopes)
-                }
-            }
-            
-            # Connect to Microsoft Graph
-            try {
-                Connect-MgGraph @ConnectParams -ErrorAction Stop
-                Write-Verbose "Successfully connected to Microsoft Graph"
-            }
-            catch {
-                throw "Failed to connect to Microsoft Graph: $($_.Exception.Message)"
-            }
-            finally {
-                # Clear sensitive credentials if used (PSCredential object)
-                if ($ConnectParams.ContainsKey('ClientSecretCredential')) { 
-                    $ConnectParams['ClientSecretCredential'] = $null 
-                }
-            }
-            
-            # Validate permissions for delegated auth (Interactive only)
-            if ($AuthMethod -eq 'Interactive' -and @($RequiredScopes).Count -gt 0) {
-                try {
-                    $Context = Get-MgContext
-                    $CurrentScopes = @($Context.Scopes)
-                    $ReqScopes = @($RequiredScopes)
-                    $MissingScopes = @($ReqScopes | Where-Object { $_ -notin $CurrentScopes })
-                    if (@($MissingScopes).Count -gt 0) {
-                        throw "Missing required scopes: $($MissingScopes -join ', ')"
-                    }
-                    
-                    Write-Verbose "Validated all required scopes: $($RequiredScopes -join ', ')"
-                }
-                catch {
-                    throw "Failed to validate permissions: $($_.Exception.Message)"
-                }
-            }
-            
-            # Return account context
-            $Context = Get-MgContext
-            $Account = $Context.Account
-            Write-Verbose "Connected as: $Account"
-            return $Account
-        }
-        catch {
-            Write-Error "Connection failed: $($_.Exception.Message)"
-            throw
-        }
-    }
+		[Parameter(HelpMessage = "Password for the certificate file when the certificate is password-protected")]
+		[SecureString]$AuthCertPassword,
 
-    End {
-        # End function and report memory usage 
-        [double]$MemoryUsage = [Math]::Round(([System.GC]::GetTotalMemory($false) / 1MB), 2)
-        Write-Verbose "Function finished. Memory usage: $MemoryUsage MB"
-    }
-}
-function Invoke-TboneLog { 
-<#
-.SYNOPSIS
-    Unified tiny logger for PowerShell 5.1–7.5 and Azure Automation; overrides Write-* cmdlets and stores all messages in-memory
-.DESCRIPTION
-    A lightweight, cross-platform logging solution that intercepts all Write-Host, Write-Output, Write-Verbose, 
-    Write-Warning, and Write-Error calls. Stores messages in memory with timestamps and can optionally output to:
-    -LogToGUI - Console (real-time during execution) -LogToDisk - Disk (log file at script completion) -LogToEventlog - Windows Event Log (Application log)
-.NOTES
-    Author:  @MrTbone_se (T-bone Granheden)
-    Version: 1.1.0
-    
-    Version History:
-    1.0 - Initial version
-    1.0.1 - Fixed event log source creation for first-time runs
-    1.1.0 - Added parameter logName and logEventIds to customize event log source and file log name
-#>
-    [CmdletBinding()]
-    param(
-        [Parameter(                     HelpMessage='Start=Begin logging, Stop=End and output log array')]
-        [ValidateSet('Start','Stop')]
-        [string]$LogMode,
-        [Parameter(                     HelpMessage='Name of Log, to set name for Eventlog and Filelog')]
-        [string]$LogName        = "PowerShellScript",
-        [Parameter(                     HelpMessage='Show output in console during execution')]
-        [bool]$LogToGUI         = $true,
-        [Parameter(                     HelpMessage='Write complete log array to Windows Eventlog when script ends')]
-        [bool]$LogToEventlog    = $true,
-        [Parameter(                     HelpMessage='EventLog IDs as hashtable: @{Info=11001; Warn=11002; Error=11003}')]
-        [hashtable]$LogEventIds = @{Info=11001; Warn=11002; Error=11003},
-        [Parameter(                     HelpMessage='Return complete log array as Host output when script ends (Good for Intune Remediations)')]
-        [bool]$LogToHost        = $True,
-        [Parameter(                     HelpMessage='Write complete log array to filelog on disk when script ends')]
-        [bool]$LogToDisk        = $true,
-        [Parameter(                     HelpMessage='Path where Disk logs are saved (if LogToDisk is enabled)')]
-        [string]$LogPath        = "$env:TEMP"
-    )
-    # Auto-detect mode: if logger functions is already loaded in memory and no mode specified, assume Stop
-    if(!$LogMode){$LogMode=if(Get-Variable -Name _l -Scope Global -EA 0){'Stop'}else{'Start'}}
-    if(!$LogPath){$LogPath=if($global:_p){$global:_p}elseif($env:TEMP){$env:TEMP}else{'/tmp'}}
-    # Stop mode: Save logs and cleanup
-    if ($LogMode -eq 'Stop') {
-        if((Get-Variable -Name _l -Scope Global -EA 0) -and (Test-Path function:\global:_Save)){_Save;if($global:_r){,$global:_l.ToArray()}}
-        Unregister-Event -SourceIdentifier PowerShell.Exiting -ea 0 -WhatIf:$false
-        if(Test-Path function:\global:_Clean){_Clean}
-        return
-    }
-    # Start mode: Initialize logging and proxy all Write-* functions
-    if ($LogMode -eq 'Start') {
-        # Create helper functions and variables
-        $global:_az=$env:AZUREPS_HOST_ENVIRONMENT -or $env:AUTOMATION_ASSET_ACCOUNTID # Detect Azure Automation environment
-        $global:_l=[Collections.Generic.List[string]]::new();$global:_g=$LogToGUI;$global:_s=$Logname;$global:_n="{0}-{1:yyyyMMdd-HHmmss}"-f$Logname,(Get-Date);$global:_p=$LogPath;$global:_d=$LogToDisk;$global:_e=$LogToEventlog;$global:_i=$LogEventIds;$global:_r=$LogToHost;$global:_w=([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
-        if(!(Test-Path function:\global:_Time)){function global:_Time{Get-Date -f 'yyyy-MM-dd,HH:mm:ss'}}
-        if(!(Test-Path function:\global:_ID)){function global:_ID{$c=(Get-PSCallStack)[2];$n=if($c.Command -and $c.Command -ne '<ScriptBlock>'){$c.Command}elseif($c.FunctionName -and $c.FunctionName -ne '<ScriptBlock>'){$c.FunctionName}else{'Main-Script'};if($n -like '*.ps1'){'Main-Script'}else{$n}}}
-        if(!(Test-Path function:\global:_Save)){function global:_Save{try{if($global:_d){[IO.Directory]::CreateDirectory($global:_p)|Out-Null;[IO.File]::WriteAllLines((Join-Path $global:_p "$($global:_n).log"),$global:_l.ToArray())};if($global:_e -and $global:_w){$isAdmin=$false;try{$id=[Security.Principal.WindowsIdentity]::GetCurrent();$isAdmin=([Security.Principal.WindowsPrincipal]::new($id)).IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)}catch{};$la=$global:_l -join"`n";$h=$la -match ',ERROR,';$et=if($h){'Error'}elseif($la -match ',WARN,'){'Warning'}else{'Information'};$eid=if($h){$global:_i.Error}elseif($la -match ',WARN,'){$global:_i.Warn}else{$global:_i.Info};$ok=$false;try{Write-EventLog -LogName Application -Source $global:_s -EventId $eid -EntryType $et -Message $la -EA Stop;$ok=$true}catch{};if(-not $ok -and $isAdmin){try{[Diagnostics.EventLog]::CreateEventSource($global:_s,'Application')}catch{};try{Write-EventLog -LogName Application -Source $global:_s -EventId $eid -EntryType $et -Message $la}catch{}}}}catch{}}}
-        if(!(Test-Path function:\global:_Clean)){function global:_Clean{$WhatIfPreference=$false;Remove-Item -Path function:\Write-Host,function:\Write-Output,function:\Write-Warning,function:\Write-Error,function:\Write-Verbose,function:\_Save,function:\_Clean,function:\_ID,function:\_Time -ea 0 -Force;Remove-Variable -Name _l,_g,_s,_n,_p,_d,_e,_i,_r,_w,_az -Scope Global -ea 0}}
-        # Register exit handler FIRST (before Write-* overrides)
-        $null=Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action{if($global:_l){try{_Save}catch{}};if(Test-Path function:\_Clean){_Clean}} -MaxTriggerCount 1
-        # Create Write-* proxy functions (skip in Azure Automation)
-        function Script:Write-Host{$m="$args";$c=(Get-PSCallStack)[1];$r="Row$($c.ScriptLineNumber)";$e="$(_Time),INFO,$r,$(_ID),$m";$global:_l.Add($e);if($global:_g){if($global:_az){Microsoft.PowerShell.Utility\Write-Output $m}else{Microsoft.PowerShell.Utility\Write-Host $e -ForegroundColor Green}}}
-        function Script:Write-Output{$m="$args";$c=(Get-PSCallStack)[1];$r="Row$($c.ScriptLineNumber)";$e="$(_Time),OUTPUT,$r,$(_ID),$m";$global:_l.Add($e);if($global:_g){if($global:_az){Microsoft.PowerShell.Utility\Write-Output $m}else{Microsoft.PowerShell.Utility\Write-Host $e -ForegroundColor Green}}}
-        function Script:Write-Verbose{$m="$args";$c=(Get-PSCallStack)[1];$r="Row$($c.ScriptLineNumber)";$e="$(_Time),VERBOSE,$r,$(_ID),$m";$global:_l.Add($e);if($global:_g -and $VerbosePreference -ne 'SilentlyContinue'){if($global:_az){Microsoft.PowerShell.Utility\Write-Verbose $m}else{Microsoft.PowerShell.Utility\Write-Host $e -ForegroundColor cyan}}}
-        function Script:Write-Warning{$m="$args";$c=(Get-PSCallStack)[1];$r="Row$($c.ScriptLineNumber)";$e="$(_Time),WARN,$r,$(_ID),$m";$global:_l.Add($e);if($global:_g){if($global:_az){Microsoft.PowerShell.Utility\Write-Warning $m}else{Microsoft.PowerShell.Utility\Write-Host $e -ForegroundColor Yellow}};if($WarningPreference -eq 'Stop'){_Save;_Clean;exit}}
-        function Script:Write-Error{$m="$args";$c=(Get-PSCallStack)[1];$r="Row$($c.ScriptLineNumber)";$e="$(_Time),ERROR,$r,$(_ID),$m";$global:_l.Add($e);if($global:_g){if($global:_az){Microsoft.PowerShell.Utility\Write-Error $m}else{Microsoft.PowerShell.Utility\Write-Host $e -ForegroundColor Red}};if($ErrorActionPreference -eq 'Stop'){_Save;_Clean;exit}}
-    }
+		[Parameter(HelpMessage = "Use device code flow for interactive sign-in")]
+		[switch]$UseDeviceCode,
+
+		[Parameter(HelpMessage = "Context persistence scope. 'Process' isolates the connection to the current process.")]
+		[ValidateSet('Process', 'CurrentUser')]
+		[string]$ContextScope = 'CurrentUser',
+
+		[Parameter(HelpMessage = "Microsoft Graph cloud environment (Global, USGov, USGovDoD, China, Germany)")]
+		[ValidateSet('Global', 'USGov', 'USGovDoD', 'China', 'Germany')]
+		[string]$Environment = 'Global'
+	)
+
+	$ErrorActionPreference = 'Stop'
+
+	$hasClientId = -not [string]::IsNullOrWhiteSpace($AuthClientId)
+	$hasTenantId = -not [string]::IsNullOrWhiteSpace($AuthTenantId)
+	$hasClientSecret = $false
+	if ($null -ne $AuthClientSecret) {
+		if ($AuthClientSecret -is [SecureString]) {
+			$hasClientSecret = ($AuthClientSecret.Length -gt 0)
+		}
+		elseif ($AuthClientSecret -is [string]) {
+			$hasClientSecret = -not [string]::IsNullOrWhiteSpace($AuthClientSecret)
+		}
+		else {
+			$hasClientSecret = $true
+		}
+	}
+	$hasCertInput = -not [string]::IsNullOrWhiteSpace($AuthCertThumbprint) -or
+	-not [string]::IsNullOrWhiteSpace($AuthCertName) -or
+	-not [string]::IsNullOrWhiteSpace($AuthCertPath)
+	$hasManagedIdentity = ((-not [string]::IsNullOrWhiteSpace($env:IDENTITY_ENDPOINT) -and -not [string]::IsNullOrWhiteSpace($env:IDENTITY_HEADER)) -or
+		-not [string]::IsNullOrWhiteSpace($env:MSI_ENDPOINT))
+
+	if (($hasClientSecret -or $hasCertInput) -and -not ($hasClientId -and $hasTenantId)) {
+		Write-Warning 'App-only credential supplied without both AuthClientId and AuthTenantId. Falling back to Managed Identity or Interactive authentication.'
+	}
+
+	$authMethod = if ($hasClientSecret -and $hasClientId -and $hasTenantId) { 'ClientSecret' }
+	elseif ($hasCertInput -and $hasClientId -and $hasTenantId) { 'Certificate' }
+	elseif ($hasManagedIdentity) { 'ManagedIdentity' }
+	else { 'Interactive' }
+
+	Write-Verbose "Using Graph authentication method: $authMethod"
+
+	try {
+		$existing = Get-MgContext -ErrorAction SilentlyContinue
+		if ($existing) {
+			if ($authMethod -eq 'Interactive') {
+				$currentScopes = @($existing.Scopes)
+				$missingScopes = @($RequiredScopes | Where-Object { $_ -notin $currentScopes })
+				if ($missingScopes.Count -eq 0) {
+					Write-Verbose 'Reusing existing Microsoft Graph context with valid scopes.'
+					return $existing.Account
+				}
+			}
+			else {
+				$tenantMatches = (-not $hasTenantId) -or ($existing.TenantId -eq $AuthTenantId)
+				$clientMatches = (-not $hasClientId) -or ($existing.ClientId -eq $AuthClientId)
+				if ($tenantMatches -and $clientMatches) {
+					Write-Verbose 'Reusing existing Microsoft Graph context for the same tenant/client.'
+					return $existing.Account
+				}
+			}
+			Disconnect-MgGraph -ErrorAction SilentlyContinue
+		}
+	}
+	catch {
+		Write-Verbose "No reusable Graph context found. Continuing with a fresh connection. $($_.Exception.Message)"
+	}
+
+	$connectParams = @{ NoWelcome = $true; ContextScope = $ContextScope }
+	if ($Environment -ne 'Global') {
+		$connectParams['Environment'] = $Environment
+		Write-Verbose "Using Microsoft Graph environment: $Environment"
+	}
+
+	switch ($authMethod) {
+		'ManagedIdentity' {
+			if (-not $env:IDENTITY_ENDPOINT -or -not $env:IDENTITY_HEADER) {
+				throw 'Managed Identity environment variables are not set.'
+			}
+			$connectParams['Identity'] = $true
+			if ($hasClientId) {
+				$connectParams['ClientId'] = $AuthClientId
+			}
+		}
+
+		'ClientSecret' {
+			if (-not $hasClientId -or -not $hasTenantId) {
+				throw 'ClientSecret authentication requires both AuthClientId and AuthTenantId.'
+			}
+
+			$secureSecret = if ($AuthClientSecret -is [SecureString]) { $AuthClientSecret }
+			elseif ($AuthClientSecret -is [string]) { ConvertTo-SecureString -String $AuthClientSecret -AsPlainText -Force }
+			else { throw 'AuthClientSecret must be either a string or SecureString.' }
+
+			$connectParams['TenantId'] = $AuthTenantId
+			$connectParams['ClientSecretCredential'] = [System.Management.Automation.PSCredential]::new($AuthClientId, $secureSecret)
+		}
+
+		'Certificate' {
+			if (-not $hasClientId -or -not $hasTenantId) {
+				throw 'Certificate authentication requires both AuthClientId and AuthTenantId.'
+			}
+
+			$connectParams['ClientId'] = $AuthClientId
+			$connectParams['TenantId'] = $AuthTenantId
+
+			if ($AuthCertThumbprint) {
+				$connectParams['CertificateThumbprint'] = $AuthCertThumbprint
+			}
+			elseif ($AuthCertName) {
+				$connectParams['CertificateName'] = $AuthCertName
+			}
+			elseif ($AuthCertPath) {
+				if (-not (Test-Path -Path $AuthCertPath)) {
+					throw "Certificate file not found: $AuthCertPath"
+				}
+
+				try {
+					[System.Security.Cryptography.X509Certificates.X509Certificate2]$cert = $null
+					[System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]$keyFlags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::MachineKeySet
+
+					if ('System.Security.Cryptography.X509Certificates.X509CertificateLoader' -as [type]) {
+						$plainPassword = if ($AuthCertPassword) { [System.Net.NetworkCredential]::new('', $AuthCertPassword).Password } else { $null }
+						$cert = [System.Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadPkcs12FromFile($AuthCertPath, $plainPassword, $keyFlags)
+					}
+					elseif ($AuthCertPassword) {
+						$cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($AuthCertPath, $AuthCertPassword, $keyFlags)
+					}
+					else {
+						$cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($AuthCertPath, [string]::Empty, $keyFlags)
+					}
+
+					if (-not $cert.HasPrivateKey) {
+						throw 'Certificate does not contain a private key, which is required for authentication.'
+					}
+
+					$connectParams['Certificate'] = $cert
+				}
+				catch {
+					throw "Failed to load certificate: $($_.Exception.Message)"
+				}
+			}
+			else {
+				throw 'No certificate specified. Use AuthCertThumbprint, AuthCertName, or AuthCertPath.'
+			}
+		}
+
+		'Interactive' {
+			$connectParams['Scopes'] = @($RequiredScopes)
+			if ($UseDeviceCode) {
+				$connectParams['UseDeviceAuthentication'] = $true
+			}
+		}
+	}
+
+	try {
+		Connect-MgGraph @connectParams -ErrorAction Stop | Out-Null
+	}
+	catch {
+		throw "Failed to connect to Microsoft Graph: $($_.Exception.Message)"
+	}
+
+	$currentContext = Get-MgContext -ErrorAction Stop
+	if ($authMethod -eq 'Interactive') {
+		$currentScopes = @($currentContext.Scopes)
+		$missingScopes = @($RequiredScopes | Where-Object { $_ -notin $currentScopes })
+		if ($missingScopes.Count -gt 0) {
+			throw "Missing required Graph scopes after connecting: $($missingScopes -join ', ')"
+		}
+	}
+
+	Write-Verbose "Connected as: $($currentContext.Account)"
+	return $currentContext.Account
 }
 function Invoke-MgGraphRequestSingle {
 <#
@@ -671,23 +594,6 @@ function Invoke-MgGraphRequestSingle {
         
         [Parameter(                 HelpMessage = "Graph API properties to include")]
         [string[]]$GraphProperties,
-    
-        [Parameter(                 HelpMessage = "Graph API filters to apply")]
-        [string]$GraphFilters,
-    
-        [Parameter(                 HelpMessage = "Page size (Default is 500 for better stability)")]
-        [ValidateRange(1,1000)]
-        [int]$GraphPageSize          = 500,
-
-        [Parameter(                 HelpMessage = "Skip pagination and only get the first page. (Default is false)")]
-        [bool]$GraphSkipPagination   = $false,
-
-        [Parameter(                 HelpMessage = "Include count of total items. Adds ConsistencyLevel header. (Default is false)")]
-        [bool]$GraphCount            = $false,
-
-        [Parameter(                 HelpMessage = "Delay in milliseconds between requests if throttled")]
-        [ValidateRange(100,5000)]
-        [int]$GraphWaitTime         = 1000,
 
         [Parameter(                 HelpMessage = "Maximum retry attempts for failed requests when throttled")]
         [ValidateRange(1,10)]
@@ -1257,7 +1163,47 @@ function Invoke-MgGraphRequestBatch {
         Write-Verbose "Function $($MyInvocation.MyCommand.Name) finished in $($Duration.ToString('mm\:ss')) | Memory: $MemoryUsage MB"
     }
 }
-function Convert-PSObjectArrayToHashTables {
+function Get-MgDeviceIdsFromGroupRegex {
+    <#
+    .SYNOPSIS
+        Retrieves the IDs (AzureAdDeviceId) of the devices that belong to the groups matching the regular expressions.
+    #>
+        [CmdletBinding()]
+        param(
+            [string[]]$GroupRegexes
+        )
+        
+        [System.Collections.Generic.HashSet[string]]$DeviceIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        if (-not $GroupRegexes -or $GroupRegexes.Count -eq 0) { return $DeviceIds }
+    
+        Write-Verbose "Searching for groups that match the Regex patterns..."
+        $AllGroups = Invoke-MgGraphRequestSingle -GraphMethod 'GET' -GraphObject 'groups' -GraphProperties 'id,displayName'
+        
+        [string]$CombinedRegex = ($GroupRegexes -join '|')
+        $MatchedGroups = $AllGroups | Where-Object { $_.displayName -match $CombinedRegex }
+        
+        Write-Verbose "$($MatchedGroups.Count) groups matching the patterns have been found."
+    
+        foreach ($Group in $MatchedGroups) {
+            Write-Verbose "Retrieving transitive members of the group: $($Group.displayName)"
+            $Members = Invoke-MgGraphRequestSingle -GraphMethod 'GET' -GraphObject "groups/$($Group.id)/transitiveMembers" -GraphProperties 'deviceId' -GraphCount $true
+            
+            $MemberList = if ($null -ne $Members -and $Members.PSObject.Properties.Match('Items').Count -gt 0) { $Members.Items } else { $Members }
+            
+            if ($MemberList) {
+                foreach ($Member in $MemberList) {
+                    if (
+                        $Member.'@odata.type' -eq '#microsoft.graph.device' -and
+                        -not [String]::IsNullOrEmpty($Member.deviceId)
+                        ) { [void]$DeviceIds.Add($Member.deviceId) }
+                }
+            }
+        }
+        
+        Write-Verbose "Total unique devices collected: $($DeviceIds.Count)"
+        return $DeviceIds
+    }
+    function Convert-PSObjectArrayToHashTables {
 <#
 .SYNOPSIS
     Converts PSObject arrays to optimized hashtables for fast O(1) lookups.
@@ -1398,7 +1344,7 @@ function Invoke-ScriptReport {
 .SYNOPSIS
     A reporting function with dynamic action tracking that generates a summary and detailed report.
 .DESCRIPTION
-    Generates comprehensive reports with dynamic action counters. Tracks Target, OldValue, NewValue, 
+    Generates comprehensive reports with dynamic action counters. Tracks Target, OldValue, NewValue,
     and Action for each processed object. Compatible with PS 5.1-7.5 and Azure Automation.
     Initialize hashtable and a small helper inline function for reporting function (invoke-scriptreport)
         [hashtable]$ReportResults = @{}
@@ -1410,7 +1356,7 @@ function Invoke-ScriptReport {
 .NOTES
     Author:  @MrTbone_se (T-bone Granheden)
     Version: 2.0
-    
+
     Version History:
     1.0 - Initial version
     2.0 - Added dynamic reporting object with dynamic action counters
@@ -2060,7 +2006,4 @@ finally { #End Script and restore preferences
     Write-Verbose "Script finished. Memory usage: $MemoryUsage MB"
 }
 #endregion
-
-
-
 
