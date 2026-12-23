@@ -1,5 +1,12 @@
 # Collection of Mr T-Bone´s Intune scripts
 
+## [Set-IntunePrimaryUsers-Loganalytics.ps1](<Set-IntunePrimaryUsers-Loganalytics.ps1>)
+Script for Intune to set Primary User on Device with loganalytics lookup
+
+### Description
+This script gets Entra Sign-in logs for Windows from loganalytics and application sign-ins,
+determines the most frequent user in the last 30 days, and sets them as Primary User.
+Uses Microsoft Graph and requires only the Microsoft.Graph.Authentication module.
 ## [Set-IntunePrimaryUsers.ps1](<Set-IntunePrimaryUsers.ps1>)
 Script for Intune to set Primary User on Device
 
